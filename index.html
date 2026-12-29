@@ -83,7 +83,7 @@ const BLOCK = -4;
 class FloorMap {
   constructor(size, cell) {
     this.n = Math.round(size / cell); this.cell = cell; this.half = size / 2;
-    this.score = new Int8Array(this.n * this.n); this.open = new Uint8Array(this.n * this.n); this.been = new Float32Array(this.n * this.n); this.trail = new Uint8Array(this.n * this.n); this.reach = 0;
+    this.score = new Int8Array(this.n * this.n); this.open = new Uint8Array(this.n * this.n); this.been = new Float32Array(this.n * this.n); this.trail = new Uint8Array(this.n * this.n); this.reach = 0; this.nf = new Uint8Array(this.n * this.n); this.nb = new Uint8Array(this.n * this.n); this.hot = [];
     this.ox = 0; this.oz = 0; this.dirty = true;
   }
   reset(x, z) { this.ox = x; this.oz = z; this.score.fill(0); this.been.fill(0); this.trail.fill(0); this.dirty = true }
@@ -102,9 +102,18 @@ class FloorMap {
   walked(x, z) { for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) { const k = this.index(x + a * this.cell, z + b * this.cell); if (k >= 0 && a * a + b * b <= 5) { this.trail[k] = 1; this.score[k] = 12 } } this.dirty = true }
   // Feed one real-world surface point: h is its height above the floor, far its distance from the phone.
   // Phone depth gets rougher with distance, so what counts as "floor" widens with it.
+  // Points only collect votes here. commit() then lets each cell move by one step per look, so a single
+  // bad frame can't repaint the floor: it takes a few seconds of steady evidence to turn white into red.
   see(x, h, z, far) {
-    const slack = .035 + .022 * far;
-    if (Math.abs(h) < slack) this.mark(x, z, 1); else if (h > slack + .05 && h < .7 && far < 3.2) this.mark(x, z, -2);
+    const slack = .035 + .022 * far, up = h > slack + .06 && h < .7 && far < 3; if (!up && Math.abs(h) >= slack) return;
+    const k = this.index(x, z); if (k < 0) return; if (!this.nf[k] && !this.nb[k]) this.hot.push(k);
+    const t = up ? this.nb : this.nf; if (t[k] < 250) t[k]++;
+  }
+  commit() {
+    for (const k of this.hot) { const f = this.nf[k], b = this.nb[k]; this.nf[k] = this.nb[k] = 0;
+      if (b >= 2 && b >= f * .6) { if (!this.trail[k]) this.score[k] = Math.max(-12, this.score[k] - (this.score[k] < 5 ? 2 : 1)) } // quick to notice furniture, slow to doubt proven floor
+      else if (f && f > b) this.score[k] = Math.min(12, this.score[k] + 1) }
+    this.hot.length = 0; this.dirty = true;
   }
   disc(x, z, r) { for (let k = 0; k < this.score.length; k++) { const p = this.point(k); if (Math.hypot(p.x - x, p.z - z) <= r) this.score[k] = Math.max(this.score[k], 4) } this.dirty = true }
   // Keep only the cells where the whole blob fits, after closing pinholes the scan missed.
@@ -546,9 +555,19 @@ function scan(info, view) {
     const h = v3.y - floorY; pts.push(v3.x, h, v3.z, d); if (d < 2.4 && Math.abs(h) < .25) { bins[Math.floor((h + .25) * 100)]++; low++ }
   }
   // Follow the floor itself: tracking drifts, and one room can sit a few centimetres above the next
-  let shift = 0; if (low > 150) { let best = 0, at = 25; for (let i = 2; i < 48; i++) { const c = bins[i - 2] + bins[i - 1] + bins[i] + bins[i + 1] + bins[i + 2]; if (c > best) { best = c; at = i } } if (best > low * .45) shift = ((at + .5) / 100 - .25) * .3 }
-  floorY += shift;
-  for (let i = 0; i < pts.length; i += 4) { home.see(pts[i], pts[i + 1] - shift, pts[i + 2], pts[i + 3]); if (!memo.known) fresh.see(pts[i], pts[i + 1] - shift, pts[i + 2], pts[i + 3]) }
+  let off = 0; if (low > 150) { let best = 0, at = 25; for (let i = 2; i < 48; i++) { const c = bins[i - 2] + bins[i - 1] + bins[i] + bins[i + 1] + bins[i + 2]; if (c > best) { best = c; at = i } } if (best > low * .45) off = (at + .5) / 100 - .25 }
+  floorY += off * .3; if (Math.abs(off) > .045) return; // height still settling: marking now would paint floor red
+  const mx = you.x - you.fx * .2, mz = you.z - you.fz * .2;
+  for (let i = 0; i < pts.length; i += 4) { const h = pts[i + 1] - off; if (h > .04 && Math.hypot(pts[i] - mx, pts[i + 2] - mz) < .5) continue; // your own feet and legs
+    home.see(pts[i], h, pts[i + 2], pts[i + 3]); if (!memo.known) fresh.see(pts[i], h, pts[i + 2], pts[i + 3]) }
+  home.commit(); if (!memo.known) fresh.commit();
+}
+// Depth is worked out from the phone's movement, and smears when it whips round or tracking jumps
+const lastLook = { m: null, t: 0 };
+function steady(m, t) {
+  const p = lastLook.m, dt = Math.max(.05, t - lastLook.t); lastLook.m = Float32Array.from(m); lastLook.t = t; if (!p) return false;
+  const turn = Math.acos(clamp(m[8] * p[8] + m[9] * p[9] + m[10] * p[10], -1, 1)) / dt, go = Math.hypot(m[12] - p[12], m[13] - p[13], m[14] - p[14]) / dt;
+  return turn < 1.4 && go < 1.8;
 }
 // Without depth, trust the flat floor areas the phone has found
 function planes(found, frame, ref) {
@@ -574,7 +593,7 @@ function arFrame(frame, t) {
     const vp = renderer.xr.getCamera().cameras[0]?.viewport; if (vp) depth.uView.value.set(vp.z, vp.w) }
   if (xr.placed) { remember(t); if (Math.hypot(you.x - xr.wx, you.z - xr.wz) > .08) { xr.wx = you.x; xr.wz = you.z; home.walked(you.x - you.fx * .25, you.z - you.fz * .25) } } // your body is a little behind the phone
   if (xr.placed && t - xr.look > .2) { xr.look = t;
-    if (info) scan(info, view); else if (!xr.hasDepth && frame.detectedPlanes) planes(frame.detectedPlanes, frame, ref);
+    if (info) { if (steady(view.transform.matrix, t)) scan(info, view) } else if (!xr.hasDepth && frame.detectedPlanes) planes(frame.detectedPlanes, frame, ref);
     if (t - xr.check > .6) { xr.check = t; refresh(); drawMini();
       if (me.path.length && !me.hop && home.bumped(blob.position, me.path[0])) me.path = home.path(blob.position, me.path[me.path.length - 1]) } // something new is in the way
     if (chartMesh.visible && memo.known) hint('Mapped ' + home.area().toFixed(1) + ' m² of floor. White is walkable, red is in the way.') }
