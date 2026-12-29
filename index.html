@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Blob at home</title>
-<meta name="claude:search" content="A little jelly blob that hops around a cutaway 3D apartment, finding its own way around the furniture. Tap the floor to drop a berry, tap the blob to pet it, call it over, send it to sleep, or show the floor map it navigates by. On a phone browser with WebXR it can also run in augmented reality in a real room, with a mini map of the floor scanned so far. A virtual pet toy with a yellow backdrop and a pink blob.">
+<meta name="claude:search" content="A little jelly blob that hops around a cutaway 3D apartment, finding its own way around the furniture. Tap the floor to drop a berry, tap the blob to pet it, call it over, send it to sleep, or show the floor map it navigates by. On a phone browser with WebXR it can also run in augmented reality in a real room, with a mini map of the floor scanned so far, which it saves in that browser and recognises next time. A virtual pet toy with a yellow backdrop and a pink blob.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&display=swap">
 <style>
@@ -31,6 +31,7 @@ header{display:flex;justify-content:space-between;align-items:flex-start;gap:12p
 #mini{position:absolute;top:78px;right:16px;width:136px;padding:4px;border:0;border-radius:18px;background:var(--milk);font-size:13px;cursor:pointer}
 #mini.open{width:min(86vw,420px,60vh)}
 #mini canvas{display:block;width:100%;border-radius:14px}
+#forget{position:absolute;top:30px;right:16px;margin-top:calc(min(86vw,420px,60vh) + 84px);min-height:44px;padding:0 16px;border:0;border-radius:18px;background:var(--milk);cursor:pointer}
 #mini span{display:block;padding:3px 0 1px}
 footer{display:grid;gap:10px;justify-items:center}
 #hint{margin:0;text-align:center;max-width:34em}
@@ -52,6 +53,7 @@ nav svg{display:block;margin:0 auto 2px;width:26px;height:26px}
     <button id="exit" class="big" hidden>Leave AR</button>
   </header>
   <button id="mini" hidden aria-label="Mini map, tap to resize"><canvas width="600" height="600"></canvas><span></span></button>
+  <button id="forget" hidden>Forget saved map</button>
   <footer>
     <p id="hint">Tap the floor to drop a berry. Tap the blob to pet it. Drag to look around.</p>
     <button id="ar" class="big" hidden>Put it in my home</button>
@@ -164,6 +166,56 @@ class FloorMap {
     return out;
   }
   area() { let c = 0; for (const s of this.score) if (s > 1) c++; return c * this.cell * this.cell }
+}
+
+/* ---------- Remembering a home ----------
+   The map is kept in this browser only. A new AR session has its own origin and direction, so an old map
+   can't just be loaded: the Matcher slides and turns the new scan over it until walls and furniture line up. */
+const pack = m => { let out = '', was = '', run = 0; for (const v of m.score) { const c = v <= BLOCK ? 'b' : v > 1 ? 'f' : 'u'; if (c === was) run++; else { if (run) out += was + run; was = c; run = 1 } } return out + was + run };
+const unpack = (text, n) => { const a = new Int8Array(n * n); let k = 0; for (const [, c, len] of text.matchAll(/([bfu])(\d+)/g)) { a.fill(c === 'b' ? -7 : c === 'f' ? 4 : 0, k, k + +len); k += +len } return k === n * n ? a : null };
+class Matcher {
+  // saved: {score, heading}; fresh: the FloorMap scanned so far; heading: where the phone faced at the start of this session
+  constructor(saved, fresh, heading) {
+    const n = this.n = fresh.n, s = saved.score; this.cell = fresh.cell; this.half = fresh.half; this.fresh = fresh;
+    this.B = new Float32Array(n * n); this.F = new Float32Array(n * n); this.box = [n, n, 0, 0];
+    for (let j = 2; j < n - 2; j++) for (let i = 2; i < n - 2; i++) { const k = j * n + i, v = s[k];
+      this.F[k] = v > 1 ? .5 : v <= BLOCK ? -1 : 0; if (v > 1) this.B[k] = -.6;
+      if (v) this.box = [Math.min(this.box[0], i), Math.min(this.box[1], j), Math.max(this.box[2], i), Math.max(this.box[3], j)] }
+    for (const [reach, worth] of [[2, .3], [1, .7], [0, 1]]) for (let k = 2 * n + 2; k < n * n - 2 * n - 2; k++) if (s[k] <= BLOCK) for (let b = -reach; b <= reach; b++) for (let a = -reach; a <= reach; a++) this.B[k + b * n + a] = Math.max(this.B[k + b * n + a], worth);
+    const b = [], f = []; for (let k = 0; k < n * n; k++) { const v = fresh.score[k]; if (v > BLOCK && v < 2) continue; const p = fresh.point(k); (v < 0 ? b : f).push([p.x - fresh.ox, p.z - fresh.oz]) }
+    this.walls = b.length; const some = (list, max) => { for (let i = list.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [list[i], list[j]] = [list[j], list[i]] } return list.slice(0, max) };
+    this.b = some(b, 130); this.f = some(f, 110); this.guess = saved.heading - heading; this.turn = 0; this.tops = [];
+  }
+  at(a, x, z, detail) { // how well does the scan fit when turned by a and moved by x, z?
+    const c = Math.cos(a), s = Math.sin(a), n = this.n, look = (T, p) => { const i = Math.floor((c * p[0] - s * p[1] + x + this.half) / this.cell), j = Math.floor((s * p[0] + c * p[1] + z + this.half) / this.cell); return i < 0 || j < 0 || i >= n || j >= n ? 0 : T[j * n + i] };
+    let sum = 0, hits = 0, clash = 0, known = 0;
+    for (const p of this.b) { const v = look(this.B, p); sum += v; if (v >= .7) hits++; if (v) known++ } for (const p of this.f) { const v = look(this.F, p); sum += v; if (v < 0) clash++ }
+    const score = sum / (this.b.length + this.f.length * .5);
+    return detail ? { score, hits: hits / Math.max(1, this.b.length), clash: clash / Math.max(1, this.f.length), known } : score;
+  }
+  // One direction per call, so the picture never stutters. Returns null until all 72 are done.
+  step() {
+    const a = this.turn++ / 72 * Math.PI * 2, [i0, j0, i1, j1] = this.box, m = v => v * this.cell - this.half; let top = { score: -9 };
+    const c = Math.cos(a), s = Math.sin(a), n = this.n, turn = p => [(c * p[0] - s * p[1]) / this.cell, (s * p[0] + c * p[1]) / this.cell], b = this.b.map(turn), f = this.f.map(turn), all = b.length + f.length * .5;
+    for (let j = j0; j <= j1; j += 2) for (let i = i0; i <= i1; i += 2) { let sum = 0;
+      for (const p of b) { const x = (i + p[0]) | 0, y = (j + p[1]) | 0; if (x >= 0 && y >= 0 && x < n && y < n) sum += this.B[y * n + x] }
+      for (const p of f) { const x = (i + p[0]) | 0, y = (j + p[1]) | 0; if (x >= 0 && y >= 0 && x < n && y < n) sum += this.F[y * n + x] }
+      let score = sum / all; const off = Math.abs(Math.atan2(Math.sin(a - this.guess), Math.cos(a - this.guess)));
+      if (off < .45 && Math.hypot(m(i), m(j)) < .9) score *= 1.1; // people often start from the same place
+      if (score > top.score) top = { score, a, x: m(i), z: m(j) } }
+    this.tops.push(top); if (this.turn < 72) return null;
+    const fine = this.tops.sort((p, q) => q.score - p.score).slice(0, 7).map(t => { let best = { ...t, score: -9 };
+      for (const [da, dx, k] of [[.035, .1, 2], [.012, .04, 2]]) { const o = { ...best }; for (let u = -k; u <= k; u++) for (let v = -k; v <= k; v++) for (let w = -k; w <= k; w++) { const a = o.a + u * da, x = o.x + v * dx, z = o.z + w * dx, score = this.at(a, x, z); if (score > best.score) best = { score, a, x, z } } } return best }).sort((p, q) => q.score - p.score);
+    const best = fine[0], rival = fine.find(t => Math.hypot(t.x - best.x, t.z - best.z) > .5 || Math.abs(Math.atan2(Math.sin(t.a - best.a), Math.cos(t.a - best.a))) > .35), d = this.at(best.a, best.x, best.z, true);
+    return { ...best, ...d, rival: rival?.score ?? 0, sure: this.walls >= 60 && d.hits > .62 && d.clash < .12 && best.score > (rival?.score ?? 0) * 1.15 };
+  }
+}
+// Fill in what the new scan hasn't seen yet from the old map
+function recall(saved, fit, into) {
+  const c = Math.cos(fit.a), s = Math.sin(fit.a), n = into.n;
+  for (let k = 0; k < n * n; k++) { if (into.score[k] > 1 || into.score[k] <= BLOCK) continue; const p = into.point(k), x = p.x - into.ox, z = p.z - into.oz;
+    const i = Math.floor((c * x - s * z + fit.x + into.half) / into.cell), j = Math.floor((s * x + c * z + fit.z + into.half) / into.cell); if (i >= 0 && j >= 0 && i < n && j < n && saved.score[j * n + i]) into.score[k] = saved.score[j * n + i] }
+  into.dirty = true;
 }
 
 /* ---------- Scene ---------- */
@@ -389,8 +441,32 @@ view.addEventListener('wheel', e => { e.preventDefault(); cam.zoom = clamp(cam.z
 addEventListener('resize', fit);
 
 /* ---------- AR: WebXR, on a browser and page that allow it ---------- */
-const home = new FloorMap(20, .1), ring = new THREE.Mesh(new THREE.RingGeometry(.09, .115, 40).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#ffcf4d' }));
+const home = new FloorMap(20, .1), fresh = new FloorMap(20, .1), ring = new THREE.Mesh(new THREE.RingGeometry(.09, .115, 40).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#ffcf4d' }));
 ring.visible = false; ring.matrixAutoUpdate = false; scene.add(ring);
+// memo.saved: the map from before. memo.known: this scan has been placed on it (or there was none), so it is safe to save over
+const memo = { saved: null, known: true, heading: 0, matcher: null, next: 0, tries: 0, saveAt: 0, failed: false };
+function loadHome() { try { const o = JSON.parse(store.get('home')), score = o && o.n === home.n && unpack(o.cells, o.n); return score ? { score, heading: o.heading, area: o.area } : null } catch { return null } }
+function saveHome() {
+  if (!xr.placed || !memo.known || home.area() < 1.5) return;
+  try { localStorage.setItem('blob-home', JSON.stringify({ n: home.n, heading: memo.heading, area: +home.area().toFixed(1), cells: pack(home) })); memo.failed = false } catch { memo.failed = true }
+}
+function remember(t) {
+  if (!memo.known) {
+    if (!memo.matcher && t > memo.next) { const m = new Matcher(memo.saved, fresh, memo.heading); if (m.walls >= 60) memo.matcher = m; else memo.next = t + 1.5 }
+    const fit = memo.matcher?.step();
+    if (fit) { memo.matcher = null; memo.next = t + 2.5; memo.tries++;
+      if (fit.sure) { recall(memo.saved, fit, home); memo.known = true; memo.saveAt = t + 5; refresh(); drawMini(); say('I know this place!'); sign('heart'); hint('Recognised your home. The saved map is back.') }
+      else if (memo.tries === 6) hint("This doesn't match the saved map yet. Scan more walls and furniture, or tap the mini map to start a new one.") }
+  } else if (t > memo.saveAt) { memo.saveAt = t + 5; saveHome() }
+}
+let sureUntil = 0;
+function forget() {
+  const b = $('forget'); if (last > sureUntil) { sureUntil = last + 4; b.textContent = 'Tap again to forget it'; setTimeout(() => b.textContent = 'Forget saved map', 4000); return }
+  sureUntil = 0; try { localStorage.removeItem('blob-home') } catch {}
+  if (memo.known) { home.reset(blob.position.x, blob.position.z); home.disc(blob.position.x, blob.position.z, .75); memo.heading = Math.atan2(you.fz, you.fx); me.path = [] }
+  Object.assign(memo, { saved: null, known: true, matcher: null, saveAt: last + 5 }); refresh(); drawMini(); b.textContent = 'Forget saved map'; hint('Starting a new map from here.');
+}
+addEventListener('visibilitychange', () => { if (document.hidden) saveHome() });
 const you = { x: 0, z: 0, fx: 0, fz: -1 };
 const xr = { placed: false, source: null, look: 0, check: 0, hasDepth: false, hasPlanes: false };
 const ROOM_HINT = $('hint').textContent;
@@ -404,7 +480,7 @@ async function enterAR() {
   Object.assign(xr, { placed: false, source: null, look: 0, check: 0, hasDepth: false, hasPlanes: false });
   Object.assign(document.body, { className: 'ar' }); $('ui').classList.add('ar'); $('ar').hidden = true; $('exit').hidden = false; document.querySelector('nav').hidden = true;
   room.visible = false; shown = false; sun.castShadow = false; setNap(false); berry = null; berryMesh.visible = false; me.size = .24; me.hop = null; me.path = []; me.mode = 'hold'; map = home; showMap(false);
-  hint('Point at the floor and move slowly. Tap when the yellow ring appears.'); say('Waiting to be let in');
+  memo.saved = loadHome(); hint((memo.saved ? 'I have a map of ' + memo.saved.area + ' m² saved. ' : '') + 'Point at the floor and move slowly. Tap when the yellow ring appears.'); say('Waiting to be let in');
   session.addEventListener('end', leaveAR);
   session.addEventListener('select', e => {
     if (!xr.placed) { if (ring.visible) settle(); return }
@@ -415,11 +491,13 @@ async function enterAR() {
   try { xr.source = await session.requestHitTestSource({ space: await session.requestReferenceSpace('viewer') }) } catch { hint('This phone cannot find surfaces in the browser.') }
 }
 function settle() {
-  const p = new THREE.Vector3().setFromMatrixPosition(ring.matrix); floorY = p.y; blob.position.copy(p); home.reset(p.x, p.z); home.disc(p.x, p.z, .75);
+  const p = new THREE.Vector3().setFromMatrixPosition(ring.matrix); floorY = p.y; blob.position.copy(p); home.reset(p.x, p.z); home.disc(p.x, p.z, .75); fresh.reset(p.x, p.z);
+  Object.assign(memo, { known: !memo.saved, heading: Math.atan2(you.fz, you.fx), matcher: null, next: 0, tries: 0, saveAt: last + 5 });
   xr.placed = shown = true; ring.visible = false; me.mode = 'idle'; me.wait = 1.5; me.vel = -4; document.querySelector('nav').hidden = false; say('Sniffing the new place');
-  $('mini').hidden = false; drawMini(); hint('Your camera is its eyes. Sweep it across new floor and it will go and explore.');
+  $('mini').hidden = false; drawMini(); hint(memo.saved ? 'Look around at walls and furniture so it can recognise your home.' : 'Your camera is its eyes. Sweep it across new floor and it will go and explore.');
 }
 function leaveAR() {
+  saveHome(); xr.placed = false; $('mini').classList.remove('open'); $('forget').hidden = true;
   document.body.className = ''; $('ui').classList.remove('ar'); $('ar').hidden = false; $('exit').hidden = true; document.querySelector('nav').hidden = false; $('mini').hidden = true; depth.uOn.value = 0; ring.visible = false; xr.source = null;
   room.visible = shown = true; sun.castShadow = true; map = roomMap; floorY = 0; me.size = .74; roomMap.dirty = true; blob.position.set(.6, 0, .6); me.hop = null; me.path = []; me.mode = 'idle'; me.wait = 1; me.lift = 0; berry = null; berryMesh.visible = false; showMap(false); hint(ROOM_HINT); say('Back in the apartment');
   camera.position.set(0, 0, 0); camera.fov = 28; setTimeout(fit, 60);
@@ -432,7 +510,7 @@ function scan(info, view) {
   for (let i = 0; i < 44; i++) for (let j = 0; j < 60; j++) {
     const u = (i + jx) / 44, v = (j + jy) / 60, d = info.getDepthInMeters(u, v); if (!(d > .25 && d < 4.5)) continue;
     v3.set(u * 2 - 1, 1 - v * 2, 0).applyMatrix4(inv); v3.multiplyScalar(d / -v3.z).applyMatrix4(world); // depth is measured along the view axis
-    const h = v3.y - floorY; home.see(v3.x, h, v3.z, d); if (d < 2.2 && Math.abs(h) < .07) { sum += h; count++ }
+    const h = v3.y - floorY; home.see(v3.x, h, v3.z, d); if (!memo.known) fresh.see(v3.x, h, v3.z, d); if (d < 2.2 && Math.abs(h) < .07) { sum += h; count++ }
   }
   if (count > 150) floorY += clamp(sum / count, -.03, .03) * .08; // follow slow tracking drift
 }
@@ -443,7 +521,7 @@ function planes(found, frame, ref) {
     const xs = poly.map(q => q.x), zs = poly.map(q => q.z);
     for (let x = Math.min(...xs); x < Math.max(...xs); x += .05) for (let z = Math.min(...zs); z < Math.max(...zs); z += .05) {
       let inside = false; for (let a = 0, b = poly.length - 1; a < poly.length; b = a++) if (poly[a].z > z !== poly[b].z > z && x < (poly[b].x - poly[a].x) * (z - poly[a].z) / (poly[b].z - poly[a].z) + poly[a].x) inside = !inside;
-      if (inside) home.mark(x, z, 1) } }
+      if (inside) { home.mark(x, z, 1); if (!memo.known) fresh.mark(x, z, 1) } } }
 }
 function arFrame(frame, t) {
   const ref = renderer.xr.getReferenceSpace(), pose = ref && frame.getViewerPose(ref); if (!pose) return; const view = pose.views[0];
@@ -458,11 +536,12 @@ function arFrame(frame, t) {
     tex.image.data.set(bytes.subarray(0, tex.image.data.length)); tex.needsUpdate = true;
     depth.uToMetres.value = info.rawValueToMeters; depth.uToDepth.value.fromArray(info.normDepthBufferFromNormView.matrix);
     const vp = renderer.xr.getCamera().cameras[0]?.viewport; if (vp) depth.uView.value.set(vp.z, vp.w) }
+  if (xr.placed) remember(t);
   if (xr.placed && t - xr.look > .2) { xr.look = t;
     if (info) scan(info, view); else if (!xr.hasDepth && frame.detectedPlanes) planes(frame.detectedPlanes, frame, ref);
     if (t - xr.check > .6) { xr.check = t; refresh(); drawMini();
       if (me.path.length && !me.hop && !home.clear(blob.position, me.path[0])) me.path = home.path(blob.position, me.path[me.path.length - 1]) } // something new is in the way
-    if (chartMesh.visible) hint('Mapped ' + home.area().toFixed(1) + ' m² of floor. White is walkable, red is in the way.') }
+    if (chartMesh.visible && memo.known) hint('Mapped ' + home.area().toFixed(1) + ' m² of floor. White is walkable, red is in the way.') }
 }
 
 // The little map in the corner: scanned floor, things in the way, the blob and you
@@ -479,14 +558,14 @@ function drawMini() {
   if (me.path.length) { g.strokeStyle = COLORS[tint]; g.lineWidth = S / 90; g.setLineDash([S / 45, S / 60]); g.beginPath(); g.moveTo(...at(blob.position)); for (const o of me.path) g.lineTo(...at(o)); g.stroke(); g.setLineDash([]) }
   const [x, y] = at(blob.position); g.fillStyle = COLORS[tint]; g.strokeStyle = '#33182b'; g.lineWidth = S / 90; g.beginPath(); g.arc(x, y, S / 24, 0, 7); g.fill(); g.stroke();
   const [u, v] = at(you), r = S / 17; g.save(); g.translate(u, v); g.rotate(Math.atan2(you.fx, -you.fz)); g.fillStyle = '#2f9fd0'; g.beginPath(); g.moveTo(0, -r); g.lineTo(r * .75, r * .8); g.lineTo(0, r * .4); g.lineTo(-r * .75, r * .8); g.closePath(); g.fill(); g.strokeStyle = '#fff'; g.stroke(); g.restore();
-  $('mini').lastElementChild.textContent = home.area().toFixed(1) + ' m² of floor';
+  $('mini').lastElementChild.textContent = !memo.known ? 'Matching saved map' : home.area().toFixed(1) + (memo.failed ? ' m², not saved' : ' m² of floor');
 }
 
 /* ---------- Controls and loop ---------- */
 function showMap(on) { chartMesh.visible = on; $('map').setAttribute('aria-pressed', on); if (on) { refresh(); drawChart() } hint(on ? 'White is where it can walk. Red is in the way.' : renderer.xr.isPresenting ? 'Tap the floor to drop a berry. Tap the blob to pet it.' : ROOM_HINT) }
 let tint = +store.get('color') || 0; const paint = () => { skin.color.set(COLORS[tint]); $('chip').setAttribute('fill', COLORS[tint]) }; paint();
 $('color').onclick = () => { tint = (tint + 1) % COLORS.length; store.set('color', tint); paint(); if (!calm) me.vel += 3 };
-$('come').onclick = call; $('mini').onclick = () => { $('mini').classList.toggle('open'); drawMini() };
+$('come').onclick = call; $('mini').onclick = () => { $('forget').hidden = !$('mini').classList.toggle('open'); drawMini() }; $('forget').onclick = forget;
 $('treat').onclick = () => dropBerry(); $('nap').onclick = () => setNap(me.mode !== 'sleep'); $('map').onclick = () => showMap(!chartMesh.visible);
 $('name').value = store.get('name') || 'Pudding'; $('name').oninput = e => store.set('name', e.target.value); $('name').onkeydown = e => { if (e.key === 'Enter') e.target.blur() };
 $('ar').onclick = enterAR; $('exit').onclick = () => renderer.xr.getSession()?.end();
@@ -501,7 +580,7 @@ renderer.setAnimationLoop((ms, frame) => {
   if (chartMesh.visible && t - redraw > .3) { redraw = t; refresh(); drawChart() }
   renderer.render(scene, camera);
 });
-window.blobDebug = { FloorMap, you, call, setFloor(y) { floorY = y }, me, blob, roomMap, home, scan, xr, depth, get map() { return map } };
+window.blobDebug = { FloorMap, Matcher, pack, unpack, recall, memo, fresh, you, call, setFloor(y) { floorY = y }, me, blob, roomMap, home, scan, xr, depth, get map() { return map } };
 }
 </script>
 </body>
