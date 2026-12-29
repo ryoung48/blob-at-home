@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Blob at home</title>
-<meta name="claude:search" content="A little jelly blob that hops around a cutaway 3D apartment, finding its own way around the furniture. Tap the floor to drop a berry, tap the blob to pet it, send it to sleep, or show the floor map it navigates by. On a phone browser with WebXR it can also run in augmented reality in a real room. A virtual pet toy with a yellow backdrop and a pink blob.">
+<meta name="claude:search" content="A little jelly blob that hops around a cutaway 3D apartment, finding its own way around the furniture. Tap the floor to drop a berry, tap the blob to pet it, call it over, send it to sleep, or show the floor map it navigates by. On a phone browser with WebXR it can also run in augmented reality in a real room, with a mini map of the floor scanned so far. A virtual pet toy with a yellow backdrop and a pink blob.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&display=swap">
 <style>
@@ -28,10 +28,14 @@ header{display:flex;justify-content:space-between;align-items:flex-start;gap:12p
 #name:hover,#name:focus{border-color:var(--ink);outline:0}
 #status{margin:2px 0 0}
 .ar #name,.ar #status{color:#fff;text-shadow:0 1px 6px #000a}
+#mini{position:absolute;top:78px;right:16px;width:136px;padding:4px;border:0;border-radius:18px;background:var(--milk);font-size:13px;cursor:pointer}
+#mini.open{width:min(86vw,420px,60vh)}
+#mini canvas{display:block;width:100%;border-radius:14px}
+#mini span{display:block;padding:3px 0 1px}
 footer{display:grid;gap:10px;justify-items:center}
 #hint{margin:0;text-align:center;max-width:34em}
 .ar #hint{background:var(--milk);padding:8px 14px;border-radius:14px}
-nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:min(420px,100%);background:var(--milk);border-radius:24px;padding:6px;box-shadow:0 4px 0 #33182b26}
+nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));width:min(420px,100%);background:var(--milk);border-radius:24px;padding:6px;box-shadow:0 4px 0 #33182b26}
 nav button{border:0;background:none;border-radius:18px;padding:8px 4px 6px;min-height:58px;cursor:pointer;font-size:14px}
 nav button:active,nav button[aria-pressed=true]{background:var(--sun)}
 nav svg{display:block;margin:0 auto 2px;width:26px;height:26px}
@@ -47,10 +51,12 @@ nav svg{display:block;margin:0 auto 2px;width:26px;height:26px}
     <claude-share></claude-share>
     <button id="exit" class="big" hidden>Leave AR</button>
   </header>
+  <button id="mini" hidden aria-label="Mini map, tap to resize"><canvas width="600" height="600"></canvas><span></span></button>
   <footer>
     <p id="hint">Tap the floor to drop a berry. Tap the blob to pet it. Drag to look around.</p>
     <button id="ar" class="big" hidden>Put it in my home</button>
     <nav>
+      <button id="come"><svg viewBox="0 0 26 26"><path d="M4 10v6h4l7 5V5L8 10z" fill="#e8503a" stroke="#33182b" stroke-width="1.5" stroke-linejoin="round"/><path d="M18 9c2 2 2 6 0 8m3-11c4 4 4 10 0 14" fill="none" stroke="#33182b" stroke-width="1.8" stroke-linecap="round"/></svg>Come</button>
       <button id="treat"><svg viewBox="0 0 26 26"><circle cx="13" cy="16" r="8" fill="#5b4bb5"/><path d="M13 9V4m0 4c2-4 5-4 8-3-1 3-4 4-8 3" fill="#4f9a4a" stroke="#33182b" stroke-width="1.5"/></svg>Treat</button>
       <button id="nap" aria-pressed="false"><svg viewBox="0 0 26 26"><path d="M20 16A9 9 0 1 1 11 4a8 8 0 0 0 9 12" fill="#33182b"/></svg><span>Nap</span></button>
       <button id="map" aria-pressed="false"><svg viewBox="0 0 26 26"><path d="M3 6l7-3 7 3 6-3v17l-6 3-7-3-7 3z" fill="#7cc3d8" stroke="#33182b" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 3v17m7-14v17" stroke="#33182b" stroke-width="1.5"/></svg>Map</button>
@@ -70,14 +76,15 @@ const store = { get(k) { try { return localStorage.getItem('blob-' + k) } catch 
                 set(k, v) { try { localStorage.setItem('blob-' + k, v) } catch {} } };
 
 /* ---------- Floor map: one grid, used by both the apartment and AR ---------- */
-// score > 1 means floor was seen there; score < -1 means something is standing there.
+// score > 1 means floor was seen there; score <= BLOCK means something is standing there.
+const BLOCK = -4;
 class FloorMap {
   constructor(size, cell) {
     this.n = Math.round(size / cell); this.cell = cell; this.half = size / 2;
-    this.score = new Int8Array(this.n * this.n); this.open = new Uint8Array(this.n * this.n);
+    this.score = new Int8Array(this.n * this.n); this.open = new Uint8Array(this.n * this.n); this.been = new Float32Array(this.n * this.n);
     this.ox = 0; this.oz = 0; this.dirty = true;
   }
-  reset(x, z) { this.ox = x; this.oz = z; this.score.fill(0); this.dirty = true }
+  reset(x, z) { this.ox = x; this.oz = z; this.score.fill(0); this.been.fill(0); this.dirty = true }
   index(x, z) {
     const i = Math.floor((x - this.ox + this.half) / this.cell), j = Math.floor((z - this.oz + this.half) / this.cell);
     return i < 0 || j < 0 || i >= this.n || j >= this.n ? -1 : j * this.n + i;
@@ -89,21 +96,39 @@ class FloorMap {
     const k = this.index(x, z); if (k < 0) return;
     this.score[k] = clamp(this.score[k] + amount, -12, 12); this.dirty = true;
   }
-  // Feed one real-world surface point. h is its height above the floor in metres.
-  see(x, h, z) { if (Math.abs(h) < .05) this.mark(x, z, 1); else if (h > .09 && h < .7) this.mark(x, z, -2) }
-  disc(x, z, r) { for (let a = -r; a <= r; a += this.cell) for (let b = -r; b <= r; b += this.cell) if (a * a + b * b <= r * r) this.mark(x + a, z + b, 4) }
-  // Keep only the cells where the whole blob fits.
+  // Feed one real-world surface point: h is its height above the floor, far its distance from the phone.
+  // Phone depth gets rougher with distance, so what counts as "floor" widens with it.
+  see(x, h, z, far) {
+    const slack = .035 + .022 * far;
+    if (Math.abs(h) < slack) this.mark(x, z, 1); else if (h > slack + .05 && h < .7 && far < 3.2) this.mark(x, z, -2);
+  }
+  disc(x, z, r) { for (let k = 0; k < this.score.length; k++) { const p = this.point(k); if (Math.hypot(p.x - x, p.z - z) <= r) this.score[k] = Math.max(this.score[k], 4) } this.dirty = true }
+  // Keep only the cells where the whole blob fits, after closing pinholes the scan missed.
   rebuild(radius) {
-    const r = Math.ceil(radius / this.cell), n = this.n, s = this.score; this.open.fill(0);
-    for (let j = r; j < n - r; j++) for (let i = r; i < n - r; i++) {
-      const k = j * n + i; if (s[k] < 2) continue;
+    const r = Math.ceil(radius / this.cell - .3), n = this.n, s = this.score; this.open.fill(0);
+    for (let j = r + 1; j < n - r - 1; j++) for (let i = r + 1; i < n - r - 1; i++) {
+      const k = j * n + i; if (s[k] <= BLOCK) continue;
+      if (s[k] < 2) { let near = 0; for (const m of [1, -1, n, -n, n + 1, n - 1, -n + 1, -n - 1]) if (s[k + m] > 1) near++; if (near < 4) continue }
       let ok = 1;
       for (let b = -r; b <= r && ok; b++) for (let a = -r; a <= r; a++)
-        if (a * a + b * b <= r * r && s[k + b * n + a] < -1) { ok = 0; break }
+        if (a * a + b * b <= r * r && s[k + b * n + a] <= BLOCK) { ok = 0; break }
       this.open[k] = ok;
     }
     this.dirty = false;
   }
+  // Is there unscanned floor right beside this cell?
+  edge(k) { const n = this.n; for (const m of [2, -2, 2 * n, -2 * n]) { const v = this.score[k + m]; if (v > BLOCK && v < 2 && !this.open[k + m]) return true } return false }
+  // Pick somewhere new: the rim of the map first, then places it has not been for a while
+  explore(pos, now) {
+    const { list } = this.flood(pos.x, pos.z); let best = -1e9, pick = null;
+    for (let i = 0; i < 80 && list.length; i++) {
+      const k = list[Math.floor(Math.random() * list.length)], p = this.point(k), d = Math.hypot(p.x - pos.x, p.z - pos.z), rim = this.edge(k);
+      const stale = this.been[k] ? Math.min(1, (now - this.been[k]) / 90) : 1.6, value = stale * 2 + (rim ? 1 : 0) + Math.min(d, 3) * .35 + Math.random() * .8;
+      if (value > best) { best = value; pick = { ...p, rim } }
+    }
+    return pick;
+  }
+  visit(x, z, now) { for (let a = -.3; a <= .31; a += this.cell) for (let b = -.3; b <= .31; b += this.cell) { const k = this.index(x + a, z + b); if (k >= 0) this.been[k] = now } }
   // Flood out from the blob, so every goal it picks is one it can reach.
   flood(x, z) {
     const n = this.n, from = new Int32Array(n * n).fill(-1), list = [];
@@ -252,14 +277,14 @@ round(.2, .15, .32, '#fffaf0', 2.3, 0, 2.65); solid('plant', 2.3, 2.65, .45, .45
 for (let i = 0; i < 11; i++) { const a = i * 2.4, up = .5 + (i % 4) * .15, m = new THREE.Mesh(new THREE.SphereGeometry(.2, 14, 10), mat(i % 2 ? '#3f8f4f' : '#57a85a')); m.scale.set(.5, 1.25, .22); m.position.set(2.3 + Math.cos(a) * .17, up, 2.65 + Math.sin(a) * .17); m.rotation.set(Math.sin(a) * .7, -a + Math.PI / 2, -Math.cos(a) * .7); m.castShadow = true; room.add(m) }
 
 /* ---------- What the blob knows, drawn on the floor ---------- */
-let map = roomMap, floorY = 0;
+let map = roomMap, floorY = 0, last = 0;
 const chart = document.createElement('canvas'), chartTex = new THREE.CanvasTexture(chart); chartTex.magFilter = THREE.NearestFilter; chartTex.colorSpace = THREE.SRGBColorSpace;
 const chartMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: chartTex, transparent: true, depthWrite: false })); chartMesh.rotation.x = -Math.PI / 2; chartMesh.visible = false; scene.add(chartMesh);
 function drawChart() {
   const n = map.n, px = 4; if (chart.width !== n * px) { chart.width = chart.height = n * px; chartTex.dispose() }
   const g = chart.getContext('2d'); g.clearRect(0, 0, n * px, n * px);
-  for (let k = 0; k < n * n; k++) { const s = map.score[k]; if (s > -2 && s < 2) continue;
-    g.fillStyle = s < 0 ? '#e8503acc' : map.open[k] ? '#fffffff0' : '#ffffff70'; g.fillRect(k % n * px, Math.floor(k / n) * px, px - 1, px - 1) }
+  for (let k = 0; k < n * n; k++) { const s = map.score[k]; if (s > BLOCK && s < 2 && !map.open[k]) continue;
+    g.fillStyle = s <= BLOCK ? '#e8503acc' : map.open[k] ? '#fffffff0' : '#ffffff70'; g.fillRect(k % n * px, Math.floor(k / n) * px, px - 1, px - 1) }
   chartTex.needsUpdate = true; chartMesh.scale.setScalar(map.half * 2); chartMesh.position.set(map.ox, floorY + .03, map.oz);
 }
 
@@ -271,8 +296,9 @@ const berryMesh = new THREE.Group(); { const b = new THREE.Mesh(new THREE.Sphere
   const l = new THREE.Mesh(new THREE.SphereGeometry(.07, 12, 8), occlude(new THREE.MeshStandardMaterial({ color: '#57a85a' }))); l.scale.set(1.3, .25, .7); l.position.set(.05, .27, 0); l.rotation.z = .4; berryMesh.add(b, l); berryMesh.visible = false; scene.add(berryMesh) }
 const refresh = () => { if (map.dirty) map.rebuild(me.size * .5) };
 function wander() {
-  refresh(); let goal = null, label = 'Going for a wander';
+  refresh(); me.come = false; let goal = null, label = 'Going for a wander';
   if (map === roomMap && Math.random() < .6) { const t = things[Math.floor(rnd(0, things.length))]; goal = { x: t.x + rnd(-.2, .2), z: t.z + rnd(-.2, .2) }; label = 'Off to see the ' + t.name; me.then = 'Inspecting the ' + t.name }
+  else if (map === home) { goal = home.explore(blob.position, last); me.then = goal?.rim ? 'What is past here? Show me' : 'Having a think'; label = goal?.rim ? 'Exploring the edge of the map' : 'Going for a wander' }
   else me.then = 'Having a think';
   me.path = map.path(blob.position, goal); me.mode = 'walk';
   if (!me.path.length) { me.mode = 'idle'; me.wait = 1; label = 'Looking for more floor' }
@@ -282,30 +308,43 @@ function dropBerry(x, z) {
   refresh(); const p = map.path(blob.position, x == null ? null : { x, z }); if (!p.length) { say('Looking for more floor'); return }
   const end = p[p.length - 1]; berry = { ...end, y: 1.1 * me.size * 1.6, v: 0 };
   berryMesh.scale.setScalar(me.size); berryMesh.visible = true;
-  setNap(false); me.path = p; me.mode = 'walk'; me.then = 'Eating a berry'; say('Berry! Berry! Berry!');
+  setNap(false); me.come = false; me.path = p; me.mode = 'walk'; me.then = 'Eating a berry'; say('Berry! Berry! Berry!');
 }
-function pet() { setNap(false); me.vel += calm ? 0 : -5; me.glow = 1.6; sign('heart'); if (!berry) { me.mode = 'idle'; me.wait = 1.8; me.path = []; say('Very pleased about that') } }
+// Come when called, and keep up if you walk off
+function yourSpot() { if (renderer.xr.isPresenting) return { x: you.x + you.fx * .55, z: you.z + you.fz * .55 }; return { x: Math.sin(cam.az) * 9, z: Math.cos(cam.az) * 9 } }
+function call() {
+  if (renderer.xr.isPresenting && !xr.placed) return;
+  setNap(false); berry = null; berryMesh.visible = false; refresh(); me.come = true; me.asked = last; me.path = map.path(blob.position, yourSpot()); me.mode = 'walk'; say('Coming!');
+}
+function pet() { setNap(false); me.come = false; me.vel += calm ? 0 : -5; me.glow = 1.6; sign('heart'); if (!berry) { me.mode = 'idle'; me.wait = 1.8; me.path = []; say('Very pleased about that') } }
 function setNap(on) { $('nap').setAttribute('aria-pressed', on); $('nap').querySelector('span').textContent = on ? 'Wake' : 'Nap';
-  if (on) { me.mode = 'sleep'; me.path = []; berry = null; berryMesh.visible = false; say('Fast asleep') } else if (me.mode === 'sleep') { me.mode = 'idle'; me.wait = .8; say('Stretching') } }
+  if (on) { me.come = false; me.mode = 'sleep'; me.path = []; berry = null; berryMesh.visible = false; say('Fast asleep') } else if (me.mode === 'sleep') { me.mode = 'idle'; me.wait = .8; say('Stretching') } }
 function arrive() {
+  if (me.come) {
+    me.come = false; me.mode = 'idle'; me.wait = 5; const at = renderer.xr.isPresenting ? you : camera.position, s = yourSpot();
+    me.want = Math.atan2(at.x - blob.position.x, at.z - blob.position.z);
+    if (map === home && Math.hypot(s.x - blob.position.x, s.z - blob.position.z) > .8) { say('Stuck! Show me the floor between us'); return }
+    me.vel += calm ? 0 : 3; me.glow = 1.2; sign('heart'); say('Here!'); return;
+  }
   if (berry) { berry = null; berryMesh.visible = false; me.fed++; store.set('fed', me.fed); me.vel += 4; me.glow = 1.4; me.mode = 'idle'; me.wait = 1.8; sign('heart'); say(me.fed === 1 ? 'First berry ever' : me.fed + ' berries eaten so far') }
   else { me.mode = 'idle'; me.wait = rnd(1, 3.2); say(me.then) }
 }
 function step(dt, t) {
   depth.uTime.value = calm ? 0 : t;
-  if (me.mode === 'idle') { me.aim = 1 + (calm ? 0 : Math.sin(t * 2.4) * .025); if ((me.wait -= dt) <= 0) wander(); else if (Math.random() < dt * .7) me.want += rnd(-1, 1) }
+  if (me.mode === 'idle') { me.aim = 1 + (calm ? 0 : Math.sin(t * 2.4) * .025); if ((me.wait -= dt) <= 0) wander(); else if (me.wait < 3 && Math.random() < dt * .7) me.want += rnd(-1, 1) }
   if (me.mode === 'sleep') { me.aim = .74 + Math.sin(t * 1.5) * .04; if ((me.sign -= dt) < 0 && !me.hop) { sign('z'); me.sign = 1.5 } }
+  if (me.come && map === home && t - me.asked > .8 && !me.hop) { me.asked = t; refresh(); me.path = map.path(blob.position, yourSpot()) }
   if (me.mode === 'walk' && !me.hop) {
     const to = me.path[0];
     if (!to) arrive();
-    else { const dx = to.x - blob.position.x, dz = to.z - blob.position.z, d = Math.hypot(dx, dz), L = Math.min(d, me.size * (berry ? .75 : .55));
+    else { const dx = to.x - blob.position.x, dz = to.z - blob.position.z, d = Math.hypot(dx, dz), L = Math.min(d, me.size * (berry || me.come ? .75 : .55));
       if (d < .02) me.path.shift();
-      else { me.want = Math.atan2(dx, dz); me.hop = { t: 0, x: blob.position.x, z: blob.position.z, dx: dx / d * L, dz: dz / d * L, up: L * .55, time: berry ? .27 : .36 } } }
+      else { me.want = Math.atan2(dx, dz); me.hop = { t: 0, x: blob.position.x, z: blob.position.z, dx: dx / d * L, dz: dz / d * L, up: L * .55, time: berry || me.come ? .27 : .36 } } }
   }
-  if (me.hop) { const h = me.hop, crouch = berry ? .07 : .13; h.t += dt;
+  if (me.hop) { const h = me.hop, crouch = berry || me.come ? .07 : .13; h.t += dt;
     if (h.t < crouch) me.aim = calm ? 1 : .76;
     else { const k = Math.min(1, (h.t - crouch) / h.time); blob.position.x = h.x + h.dx * k; blob.position.z = h.z + h.dz * k; me.lift = calm ? 0 : 4 * k * (1 - k) * h.up; me.aim = calm ? 1 : 1.16;
-      if (k === 1) { me.hop = null; me.lift = 0; me.aim = 1; if (!calm) me.vel -= 3.2 } } }
+      if (k === 1) { map.visit(blob.position.x, blob.position.z, t); me.hop = null; me.lift = 0; me.aim = 1; if (!calm) me.vel -= 3.2 } } }
   me.vel += ((me.aim - me.sq) * 210 - me.vel * 13) * dt; me.sq = clamp(me.sq + me.vel * dt, .5, 1.5);
   const wide = 1 / Math.sqrt(me.sq), s = me.size; body.scale.set(s * wide, s * me.sq, s * wide);
   me.yaw += Math.atan2(Math.sin(me.want - me.yaw), Math.cos(me.want - me.yaw)) * Math.min(1, dt * 9); blob.rotation.y = me.yaw;
@@ -352,7 +391,8 @@ addEventListener('resize', fit);
 /* ---------- AR: WebXR, on a browser and page that allow it ---------- */
 const home = new FloorMap(20, .1), ring = new THREE.Mesh(new THREE.RingGeometry(.09, .115, 40).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#ffcf4d' }));
 ring.visible = false; ring.matrixAutoUpdate = false; scene.add(ring);
-const xr = { placed: false, source: null, look: 0, hasDepth: false, hasPlanes: false };
+const you = { x: 0, z: 0, fx: 0, fz: -1 };
+const xr = { placed: false, source: null, look: 0, check: 0, hasDepth: false, hasPlanes: false };
 const ROOM_HINT = $('hint').textContent;
 const hint = t => { if ($('hint').textContent !== t) $('hint').textContent = t };
 async function enterAR() {
@@ -361,7 +401,7 @@ async function enterAR() {
     session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay', 'depth-sensing', 'plane-detection'],
       domOverlay: { root: $('ui') }, depthSensing: { usagePreference: ['cpu-optimized'], dataFormatPreference: ['luminance-alpha'] } });
   } catch (e) { hint('AR did not start: ' + (e.message || e.name) + '. Check that Chrome may use the camera, then try again.'); return }
-  Object.assign(xr, { placed: false, source: null, look: 0, hasDepth: false, hasPlanes: false });
+  Object.assign(xr, { placed: false, source: null, look: 0, check: 0, hasDepth: false, hasPlanes: false });
   Object.assign(document.body, { className: 'ar' }); $('ui').classList.add('ar'); $('ar').hidden = true; $('exit').hidden = false; document.querySelector('nav').hidden = true;
   room.visible = false; shown = false; sun.castShadow = false; setNap(false); berry = null; berryMesh.visible = false; me.size = .24; me.hop = null; me.path = []; me.mode = 'hold'; map = home; showMap(false);
   hint('Point at the floor and move slowly. Tap when the yellow ring appears.'); say('Waiting to be let in');
@@ -375,12 +415,12 @@ async function enterAR() {
   try { xr.source = await session.requestHitTestSource({ space: await session.requestReferenceSpace('viewer') }) } catch { hint('This phone cannot find surfaces in the browser.') }
 }
 function settle() {
-  const p = new THREE.Vector3().setFromMatrixPosition(ring.matrix); floorY = p.y; blob.position.copy(p); home.reset(p.x, p.z); home.disc(p.x, p.z, .6);
+  const p = new THREE.Vector3().setFromMatrixPosition(ring.matrix); floorY = p.y; blob.position.copy(p); home.reset(p.x, p.z); home.disc(p.x, p.z, .75);
   xr.placed = shown = true; ring.visible = false; me.mode = 'idle'; me.wait = 1.5; me.vel = -4; document.querySelector('nav').hidden = false; say('Sniffing the new place');
-  hint('Walk around with your camera low. The more floor it sees, the further it roams.');
+  $('mini').hidden = false; drawMini(); hint('Your camera is its eyes. Sweep it across new floor and it will go and explore.');
 }
 function leaveAR() {
-  document.body.className = ''; $('ui').classList.remove('ar'); $('ar').hidden = false; $('exit').hidden = true; document.querySelector('nav').hidden = false; depth.uOn.value = 0; ring.visible = false; xr.source = null;
+  document.body.className = ''; $('ui').classList.remove('ar'); $('ar').hidden = false; $('exit').hidden = true; document.querySelector('nav').hidden = false; $('mini').hidden = true; depth.uOn.value = 0; ring.visible = false; xr.source = null;
   room.visible = shown = true; sun.castShadow = true; map = roomMap; floorY = 0; me.size = .74; roomMap.dirty = true; blob.position.set(.6, 0, .6); me.hop = null; me.path = []; me.mode = 'idle'; me.wait = 1; me.lift = 0; berry = null; berryMesh.visible = false; showMap(false); hint(ROOM_HINT); say('Back in the apartment');
   camera.position.set(0, 0, 0); camera.fov = 28; setTimeout(fit, 60);
 }
@@ -388,23 +428,27 @@ const inv = new THREE.Matrix4(), world = new THREE.Matrix4(), v3 = new THREE.Vec
 // Turn one frame of depth into floor and obstacle marks on the map
 function scan(info, view) {
   inv.fromArray(view.projectionMatrix).invert(); world.fromArray(view.transform.matrix);
-  for (let i = 1; i < 24; i++) for (let j = 1; j < 32; j++) {
-    const u = i / 24, v = j / 32, d = info.getDepthInMeters(u, v); if (!(d > .25 && d < 3.5)) continue;
+  let sum = 0, count = 0; const jx = Math.random(), jy = Math.random(); // jitter, so repeated looks fill the gaps
+  for (let i = 0; i < 44; i++) for (let j = 0; j < 60; j++) {
+    const u = (i + jx) / 44, v = (j + jy) / 60, d = info.getDepthInMeters(u, v); if (!(d > .25 && d < 4.5)) continue;
     v3.set(u * 2 - 1, 1 - v * 2, 0).applyMatrix4(inv); v3.multiplyScalar(d / -v3.z).applyMatrix4(world); // depth is measured along the view axis
-    home.see(v3.x, v3.y - floorY, v3.z);
+    const h = v3.y - floorY; home.see(v3.x, h, v3.z, d); if (d < 2.2 && Math.abs(h) < .07) { sum += h; count++ }
   }
+  if (count > 150) floorY += clamp(sum / count, -.03, .03) * .08; // follow slow tracking drift
 }
 // Without depth, trust the flat floor areas the phone has found
 function planes(found, frame, ref) {
   for (const p of found) { if (p.orientation !== 'horizontal') continue; const pose = frame.getPose(p.planeSpace, ref); if (!pose || Math.abs(pose.transform.position.y - floorY) > .12) continue;
     const m = new THREE.Matrix4().fromArray(pose.transform.matrix), poly = p.polygon.map(q => new THREE.Vector3(q.x, 0, q.z).applyMatrix4(m));
     const xs = poly.map(q => q.x), zs = poly.map(q => q.z);
-    for (let x = Math.min(...xs); x < Math.max(...xs); x += .1) for (let z = Math.min(...zs); z < Math.max(...zs); z += .1) {
+    for (let x = Math.min(...xs); x < Math.max(...xs); x += .05) for (let z = Math.min(...zs); z < Math.max(...zs); z += .05) {
       let inside = false; for (let a = 0, b = poly.length - 1; a < poly.length; b = a++) if (poly[a].z > z !== poly[b].z > z && x < (poly[b].x - poly[a].x) * (z - poly[a].z) / (poly[b].z - poly[a].z) + poly[a].x) inside = !inside;
-      if (inside) home.mark(x, z, 2) } }
+      if (inside) home.mark(x, z, 1) } }
 }
 function arFrame(frame, t) {
   const ref = renderer.xr.getReferenceSpace(), pose = ref && frame.getViewerPose(ref); if (!pose) return; const view = pose.views[0];
+  { const m = pose.transform.matrix; let fx = -m[8], fz = -m[10], l = Math.hypot(fx, fz); if (l < .35) { fx = m[4]; fz = m[6]; l = Math.hypot(fx, fz) || 1 } // phone facing straight down: use its top edge
+    Object.assign(you, { x: m[12], z: m[14], fx: fx / l, fz: fz / l }) }
   if (!xr.placed) { let h = null; try { h = xr.source && frame.getHitTestResults(xr.source)[0]?.getPose(ref) } catch {}
     ring.visible = !!h && h.transform.matrix[5] > .85 && h.transform.position.y < pose.transform.position.y - .3; if (ring.visible) ring.matrix.fromArray(h.transform.matrix) }
   let info = null; try { info = frame.getDepthInformation?.(view) } catch {}
@@ -416,20 +460,40 @@ function arFrame(frame, t) {
     const vp = renderer.xr.getCamera().cameras[0]?.viewport; if (vp) depth.uView.value.set(vp.z, vp.w) }
   if (xr.placed && t - xr.look > .2) { xr.look = t;
     if (info) scan(info, view); else if (!xr.hasDepth && frame.detectedPlanes) planes(frame.detectedPlanes, frame, ref);
+    if (t - xr.check > .6) { xr.check = t; refresh(); drawMini();
+      if (me.path.length && !me.hop && !home.clear(blob.position, me.path[0])) me.path = home.path(blob.position, me.path[me.path.length - 1]) } // something new is in the way
     if (chartMesh.visible) hint('Mapped ' + home.area().toFixed(1) + ' m² of floor. White is walkable, red is in the way.') }
+}
+
+// The little map in the corner: scanned floor, things in the way, the blob and you
+function drawMini() {
+  const c = $('mini').firstElementChild, g = c.getContext('2d'), n = home.n, S = c.width; let a = n, b = n, p = 0, q = 0;
+  const grow = (i, j) => { a = Math.min(a, i); p = Math.max(p, i); b = Math.min(b, j); q = Math.max(q, j) };
+  for (let k = 0; k < n * n; k++) if (home.score[k] > 1 || home.score[k] <= BLOCK) grow(k % n, Math.floor(k / n));
+  const cell = o => [(o.x - home.ox + home.half) / home.cell, (o.z - home.oz + home.half) / home.cell];
+  grow(...cell(you)); grow(...cell(blob.position));
+  const span = Math.max(26, p - a + 5, q - b + 5), z = S / span, ox = (a + p + 1) / 2 - span / 2, oy = (b + q + 1) / 2 - span / 2, at = o => { const [i, j] = cell(o); return [(i - ox) * z, (j - oy) * z] };
+  g.fillStyle = '#33182b'; g.fillRect(0, 0, S, S);
+  for (let j = Math.max(0, Math.floor(b)); j <= Math.min(n - 1, q); j++) for (let i = Math.max(0, Math.floor(a)); i <= Math.min(n - 1, p); i++) { const v = home.score[j * n + i], open = home.open[j * n + i];
+    if (v > BLOCK && v < 2 && !open) continue; g.fillStyle = v <= BLOCK ? '#e8503a' : open ? '#fffaf0' : '#b9a7ae'; g.fillRect((i - ox) * z, (j - oy) * z, z + .6, z + .6) }
+  if (me.path.length) { g.strokeStyle = COLORS[tint]; g.lineWidth = S / 90; g.setLineDash([S / 45, S / 60]); g.beginPath(); g.moveTo(...at(blob.position)); for (const o of me.path) g.lineTo(...at(o)); g.stroke(); g.setLineDash([]) }
+  const [x, y] = at(blob.position); g.fillStyle = COLORS[tint]; g.strokeStyle = '#33182b'; g.lineWidth = S / 90; g.beginPath(); g.arc(x, y, S / 24, 0, 7); g.fill(); g.stroke();
+  const [u, v] = at(you), r = S / 17; g.save(); g.translate(u, v); g.rotate(Math.atan2(you.fx, -you.fz)); g.fillStyle = '#2f9fd0'; g.beginPath(); g.moveTo(0, -r); g.lineTo(r * .75, r * .8); g.lineTo(0, r * .4); g.lineTo(-r * .75, r * .8); g.closePath(); g.fill(); g.strokeStyle = '#fff'; g.stroke(); g.restore();
+  $('mini').lastElementChild.textContent = home.area().toFixed(1) + ' m² of floor';
 }
 
 /* ---------- Controls and loop ---------- */
 function showMap(on) { chartMesh.visible = on; $('map').setAttribute('aria-pressed', on); if (on) { refresh(); drawChart() } hint(on ? 'White is where it can walk. Red is in the way.' : renderer.xr.isPresenting ? 'Tap the floor to drop a berry. Tap the blob to pet it.' : ROOM_HINT) }
 let tint = +store.get('color') || 0; const paint = () => { skin.color.set(COLORS[tint]); $('chip').setAttribute('fill', COLORS[tint]) }; paint();
 $('color').onclick = () => { tint = (tint + 1) % COLORS.length; store.set('color', tint); paint(); if (!calm) me.vel += 3 };
+$('come').onclick = call; $('mini').onclick = () => { $('mini').classList.toggle('open'); drawMini() };
 $('treat').onclick = () => dropBerry(); $('nap').onclick = () => setNap(me.mode !== 'sleep'); $('map').onclick = () => showMap(!chartMesh.visible);
 $('name').value = store.get('name') || 'Pudding'; $('name').oninput = e => store.set('name', e.target.value); $('name').onkeydown = e => { if (e.key === 'Enter') e.target.blur() };
 $('ar').onclick = enterAR; $('exit').onclick = () => renderer.xr.getSession()?.end();
 for (const b of document.querySelectorAll('#ui button,#ui input')) b.addEventListener('beforexrselect', e => e.preventDefault());
 navigator.xr?.isSessionSupported('immersive-ar').then(ok => { $('ar').hidden = !ok }).catch(() => {});
 blob.position.set(.6, 0, .7); fit(); refresh();
-let last = 0, redraw = 0;
+let redraw = 0;
 renderer.setAnimationLoop((ms, frame) => {
   const t = ms / 1000, dt = Math.min(.05, t - last || .016); last = t;
   if (frame) arFrame(frame, t);
@@ -437,7 +501,7 @@ renderer.setAnimationLoop((ms, frame) => {
   if (chartMesh.visible && t - redraw > .3) { redraw = t; refresh(); drawChart() }
   renderer.render(scene, camera);
 });
-window.blobDebug = { FloorMap, me, blob, roomMap, home, scan, xr, depth, get map() { return map } };
+window.blobDebug = { FloorMap, you, call, setFloor(y) { floorY = y }, me, blob, roomMap, home, scan, xr, depth, get map() { return map } };
 }
 </script>
 </body>
